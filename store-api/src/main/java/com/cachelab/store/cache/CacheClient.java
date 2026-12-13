@@ -1,0 +1,69 @@
+package com.cachelab.store.cache;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Component;
+
+import java.time.Duration;
+import java.util.Optional;
+
+/**
+ * The single "reception desk" for Redis. Stores Java objects as JSON text.
+ *
+ * Golden rule: a cache must never break the page. If Redis is down or a value can't be read,
+ * we log a warning and behave like a cache miss, so the caller simply falls back to MySQL.
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class CacheClient {
+
+    private final StringRedisTemplate redisTemplate;
+    private final ObjectMapper objectMapper;          // Spring Boot's shared, pre-configured JSON mapper
+
+    /** GET key. Full Optional = cache hit, empty Optional = cache miss (or Redis unavailable). */
+    public <T> Optional<T> get(String key, Class<T> type) {
+        String json;
+        try {
+            json = redisTemplate.opsForValue().get(key);
+        } catch (DataAccessException ex) {
+            log.warn("CacheClient::get::Redis unavailable, treating as miss, key={}: {}", key, ex.getMessage());
+            return Optional.empty();
+        }
+        if (json == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(objectMapper.readValue(json, type));
+        } catch (JsonProcessingException ex) {
+            // e.g. the JSON shape changed after a deploy; reloading from MySQL is always safe.
+            log.warn("CacheClient::get::Unreadable cached value, treating as miss, key={}", key);
+            return Optional.empty();
+        }
+    }
+
+    /** SET key json EX ttl. A failure only means the next read is a miss, so we don't throw. */
+    public void set(String key, Object value, Duration ttl) {
+        try {
+            String json = objectMapper.writeValueAsString(value);
+            redisTemplate.opsForValue().set(key, json, ttl);
+        } catch (JsonProcessingException ex) {
+            log.warn("CacheClient::set::Could not convert value to JSON, key={}", key);
+        } catch (DataAccessException ex) {
+            log.warn("CacheClient::set::Redis unavailable, value not cached, key={}: {}", key, ex.getMessage());
+        }
+    }
+
+    /** DEL key. If this fails, the old value stays until its TTL runs out (TTL is our safety net). */
+    public void delete(String key) {
+        try {
+            redisTemplate.delete(key);
+        } catch (DataAccessException ex) {
+            log.warn("CacheClient::delete::Redis unavailable, key not deleted, key={}: {}", key, ex.getMessage());
+        }
+    }
+}
