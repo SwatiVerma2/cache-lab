@@ -1,0 +1,28 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: store-api
+
+  # ---- MySQL: the source of truth ----
+  datasource:
+    url: jdbc:mysql://127.0.0.1:3306/cache_lab?serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true
+    username: cache_lab
+    password: cache_lab_local          # local learning password only
+    hikari:
+      maximum-pool-size: 20            # at most 20 open connections to MySQL
+
+  jpa:
+    hibernate:
+      ddl-auto: none                   # we create tables with our own SQL scripts (db/ folder)
+    open-in-view: false                # close the DB session when the service method ends
+    show-sql: false
+
+  # ---- Redis: the fast copy ----
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+      database: 1                      # Redis "drawer" 1, the same one you used in Redis Insight
+      timeout: 500ms                   # give up on a slow Redis call after half a second

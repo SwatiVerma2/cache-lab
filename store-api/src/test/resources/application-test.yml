@@ -1,0 +1,7 @@
+# Used only by tests (@ActiveProfiles("test")). Everything else comes from the main application.yml.
+spring:
+  datasource:
+    url: jdbc:mysql://127.0.0.1:3306/cache_lab_test?serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true
+  data:
+    redis:
+      database: 15        # tests use Redis drawer 15, never the project's drawer 1
