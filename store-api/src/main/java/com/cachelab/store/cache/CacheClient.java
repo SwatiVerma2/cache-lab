@@ -24,6 +24,7 @@ public class CacheClient {
 
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;          // Spring Boot's shared, pre-configured JSON mapper
+    private final CacheStats cacheStats;              // hit / miss counters (lesson 1.7)
 
     /** GET key. Full Optional = cache hit, empty Optional = cache miss (or Redis unavailable). */
     public <T> Optional<T> get(String key, Class<T> type) {
@@ -32,16 +33,21 @@ public class CacheClient {
             json = redisTemplate.opsForValue().get(key);
         } catch (DataAccessException ex) {
             log.warn("CacheClient::get::Redis unavailable, treating as miss, key={}: {}", key, ex.getMessage());
+            cacheStats.recordMiss();
             return Optional.empty();
         }
         if (json == null) {
+            cacheStats.recordMiss();
             return Optional.empty();
         }
         try {
-            return Optional.of(objectMapper.readValue(json, type));
+            T value = objectMapper.readValue(json, type);
+            cacheStats.recordHit();
+            return Optional.of(value);
         } catch (JsonProcessingException ex) {
             // e.g. the JSON shape changed after a deploy; reloading from MySQL is always safe.
             log.warn("CacheClient::get::Unreadable cached value, treating as miss, key={}", key);
+            cacheStats.recordMiss();
             return Optional.empty();
         }
     }

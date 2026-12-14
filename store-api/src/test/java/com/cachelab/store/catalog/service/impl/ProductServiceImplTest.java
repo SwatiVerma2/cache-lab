@@ -1,0 +1,128 @@
+package com.cachelab.store.catalog.service.impl;
+
+import com.cachelab.store.cache.CacheClient;
+import com.cachelab.store.catalog.dto.ProductResponse;
+import com.cachelab.store.catalog.entity.Product;
+import com.cachelab.store.catalog.exception.ProductNotFoundException;
+import com.cachelab.store.catalog.repository.ProductRepository;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+/**
+ * Unit test: no Spring, no Redis, no MySQL. Mockito gives us fake CacheClient and ProductRepository objects,
+ * so we can test ONLY the cache-aside decisions in ProductServiceImpl.
+ */
+@ExtendWith(MockitoExtension.class)
+class ProductServiceImplTest {
+
+    private static final String KEY_42 = "store:product:v1:42";
+
+    @Mock
+    private ProductRepository productRepository;
+
+    @Mock
+    private CacheClient cacheClient;
+
+    @Mock
+    private TransactionTemplate transactionTemplate;
+
+    @InjectMocks
+    private ProductServiceImpl productService;
+
+    @Test
+    void cacheHitNeverTouchesMySql() {
+        ProductResponse cached = new ProductResponse(42L, "Premium Phone #42", "phones",
+                new BigDecimal("3658.80"), 302, "From Redis");
+        when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(Optional.of(cached));
+
+        ProductResponse result = productService.getById(42L);
+
+        assertThat(result).isEqualTo(cached);
+        verifyNoInteractions(productRepository);                        // MySQL was never asked
+    }
+
+    @Test
+    void cacheMissLoadsFromMySqlAndFillsTheCache() {
+        when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(Optional.empty());
+        when(productRepository.findById(42L)).thenReturn(Optional.of(product42()));
+
+        ProductResponse result = productService.getById(42L);
+
+        assertThat(result.name()).isEqualTo("Premium Phone #42");
+        verify(cacheClient).set(KEY_42, result, Duration.ofMinutes(10)); // copy saved for 10 minutes
+    }
+
+    @Test
+    void missingProductThrowsAndCachesNothing() {
+        when(cacheClient.get(anyString(), any())).thenReturn(Optional.empty());
+        when(productRepository.findById(999_999L)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> productService.getById(999_999L))
+                .isInstanceOf(ProductNotFoundException.class);
+        verify(cacheClient, never()).set(anyString(), any(), any());
+    }
+
+    @Test
+    void priceUpdateWritesMySqlFirstThenDeletesTheKey() {
+        runTransactionBlocksDirectly();
+        when(productRepository.updatePrice(42L, new BigDecimal("4999.00"))).thenReturn(1);
+        Product updated = product42();
+        updated.setPrice(new BigDecimal("4999.00"));
+        when(productRepository.findById(42L)).thenReturn(Optional.of(updated));
+
+        ProductResponse result = productService.updatePrice(42L, new BigDecimal("4999.00"));
+
+        assertThat(result.price()).isEqualByComparingTo("4999.00");
+        InOrder order = inOrder(productRepository, cacheClient);
+        order.verify(productRepository).updatePrice(42L, new BigDecimal("4999.00"));   // 1. MySQL
+        order.verify(cacheClient).delete(KEY_42);                                     // 2. then Redis
+        verify(cacheClient, never()).set(anyString(), any(), any());                  // deleted, not overwritten
+    }
+
+    @Test
+    void priceUpdateForMissingProductThrowsAndDeletesNothing() {
+        runTransactionBlocksDirectly();
+        when(productRepository.updatePrice(999_999L, BigDecimal.TEN)).thenReturn(0);   // no row matched
+
+        assertThatThrownBy(() -> productService.updatePrice(999_999L, BigDecimal.TEN))
+                .isInstanceOf(ProductNotFoundException.class);
+        verify(cacheClient, never()).delete(anyString());
+    }
+
+    /** The fake TransactionTemplate simply runs the block it is given (no real transaction in a unit test). */
+    private void runTransactionBlocksDirectly() {
+        when(transactionTemplate.execute(any()))
+                .thenAnswer(call -> call.<TransactionCallback<?>>getArgument(0).doInTransaction(null));
+    }
+
+    private static Product product42() {
+        Product product = new Product();
+        product.setId(42L);
+        product.setName("Premium Phone #42");
+        product.setCategory("phones");
+        product.setPrice(new BigDecimal("3658.80"));
+        product.setStock(302);
+        product.setDescription("From MySQL");
+        return product;
+    }
+}
