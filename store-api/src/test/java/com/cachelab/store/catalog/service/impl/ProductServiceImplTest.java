@@ -1,12 +1,14 @@
 package com.cachelab.store.catalog.service.impl;
 
 import com.cachelab.store.cache.CacheClient;
+import com.cachelab.store.cache.CacheLookup;
 import com.cachelab.store.catalog.dto.ProductResponse;
 import com.cachelab.store.catalog.entity.Product;
 import com.cachelab.store.catalog.exception.ProductNotFoundException;
 import com.cachelab.store.catalog.repository.ProductRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -22,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -36,6 +39,7 @@ import static org.mockito.Mockito.when;
 class ProductServiceImplTest {
 
     private static final String KEY_42 = "store:product:v1:42";
+    private static final String KEY_999999 = "store:product:v1:999999";
 
     @Mock
     private ProductRepository productRepository;
@@ -53,7 +57,7 @@ class ProductServiceImplTest {
     void cacheHitNeverTouchesMySql() {
         ProductResponse cached = new ProductResponse(42L, "Premium Phone #42", "phones",
                 new BigDecimal("3658.80"), 302, "From Redis");
-        when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(Optional.of(cached));
+        when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.hit(cached));
 
         ProductResponse result = productService.getById(42L);
 
@@ -62,24 +66,36 @@ class ProductServiceImplTest {
     }
 
     @Test
-    void cacheMissLoadsFromMySqlAndFillsTheCache() {
-        when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(Optional.empty());
+    void cacheMissLoadsFromMySqlAndFillsTheCacheWithAJitteredTtl() {
+        when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.miss());
         when(productRepository.findById(42L)).thenReturn(Optional.of(product42()));
 
         ProductResponse result = productService.getById(42L);
 
         assertThat(result.name()).isEqualTo("Premium Phone #42");
-        verify(cacheClient).set(KEY_42, result, Duration.ofMinutes(10)); // copy saved for 10 minutes
+        ArgumentCaptor<Duration> ttl = ArgumentCaptor.forClass(Duration.class);
+        verify(cacheClient).set(eq(KEY_42), eq(result), ttl.capture());
+        assertThat(ttl.getValue()).isBetween(Duration.ofMinutes(10), Duration.ofMinutes(12)); // 10 min + jitter
     }
 
     @Test
-    void missingProductThrowsAndCachesNothing() {
-        when(cacheClient.get(anyString(), any())).thenReturn(Optional.empty());
+    void missingProductIsRememberedForAShortTime() {
+        when(cacheClient.get(KEY_999999, ProductResponse.class)).thenReturn(CacheLookup.miss());
         when(productRepository.findById(999_999L)).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> productService.getById(999_999L))
                 .isInstanceOf(ProductNotFoundException.class);
-        verify(cacheClient, never()).set(anyString(), any(), any());
+        verify(cacheClient).setNotFound(KEY_999999, Duration.ofSeconds(60));   // marker for 60 s
+        verify(cacheClient, never()).set(anyString(), any(), any());          // no product copy
+    }
+
+    @Test
+    void knownMissingProductNeverTouchesMySql() {
+        when(cacheClient.get(KEY_999999, ProductResponse.class)).thenReturn(CacheLookup.notFound());
+
+        assertThatThrownBy(() -> productService.getById(999_999L))
+                .isInstanceOf(ProductNotFoundException.class);
+        verifyNoInteractions(productRepository);                                // answered by Redis
     }
 
     @Test

@@ -2,7 +2,10 @@ package com.cachelab.store.catalog.service.impl;
 
 import com.cachelab.store.cache.CacheClient;
 import com.cachelab.store.cache.CacheKeys;
+import com.cachelab.store.cache.CacheLookup;
+import com.cachelab.store.cache.CacheTtl;
 import com.cachelab.store.catalog.dto.ProductResponse;
+import com.cachelab.store.catalog.entity.Product;
 import com.cachelab.store.catalog.exception.ProductNotFoundException;
 import com.cachelab.store.catalog.repository.ProductRepository;
 import com.cachelab.store.catalog.service.ProductService;
@@ -19,14 +22,19 @@ import java.util.Optional;
  * Cache-aside.
  * Read (lesson 1.7): ask Redis first; only on a miss read MySQL and keep a copy in Redis.
  * Update (lesson 1.8): write MySQL, then delete the copy in Redis.
+ * Lesson 1.9: TTL jitter, and a short-lived "not found" marker for products that don't exist.
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class ProductServiceImpl implements ProductService {
 
-    /** How long a cached product lives. Lesson 1.9 adds jitter (a small random extra). */
+    /** A cached product lives 10 minutes plus a random 0–2 minutes (jitter, lesson 1.9). */
     private static final Duration PRODUCT_TTL = Duration.ofMinutes(10);
+    private static final Duration PRODUCT_TTL_JITTER = Duration.ofMinutes(2);
+
+    /** "This product doesn't exist" is remembered only briefly, so a product added later shows up quickly. */
+    private static final Duration NOT_FOUND_TTL = Duration.ofSeconds(60);
 
     private final ProductRepository productRepository;
     private final CacheClient cacheClient;
@@ -43,20 +51,29 @@ public class ProductServiceImpl implements ProductService {
         String key = CacheKeys.product(productId);
 
         // 1. Ask Redis first.
-        Optional<ProductResponse> cached = cacheClient.get(key, ProductResponse.class);
-        if (cached.isPresent()) {
+        CacheLookup<ProductResponse> cached = cacheClient.get(key, ProductResponse.class);
+        if (cached.isHit()) {
             log.debug("ProductServiceImpl::getById::cache hit, productId={}", productId);
-            return cached.get();
+            return cached.value();
+        }
+        if (cached.isNotFound()) {
+            // Redis remembers that MySQL has no such product: answer 404 without asking MySQL again.
+            log.debug("ProductServiceImpl::getById::cached not-found marker, productId={}", productId);
+            throw new ProductNotFoundException(productId);
         }
 
         // 2. Miss: go to the source of truth.
         log.debug("ProductServiceImpl::getById::cache miss, loading from MySQL, productId={}", productId);
-        ProductResponse fresh = productRepository.findById(productId)
-                .map(ProductResponse::from)
-                .orElseThrow(() -> new ProductNotFoundException(productId));
+        Optional<Product> row = productRepository.findById(productId);
+        if (row.isEmpty()) {
+            // 3a. Remember "doesn't exist" for a short time: stops cache penetration.
+            cacheClient.setNotFound(key, NOT_FOUND_TTL);
+            throw new ProductNotFoundException(productId);
+        }
 
-        // 3. Keep a copy for the next reader.
-        cacheClient.set(key, fresh, PRODUCT_TTL);
+        // 3b. Keep a copy for the next reader. Each key gets a slightly different lifetime (jitter).
+        ProductResponse fresh = ProductResponse.from(row.get());
+        cacheClient.set(key, fresh, CacheTtl.withJitter(PRODUCT_TTL, PRODUCT_TTL_JITTER));
         return fresh;
     }
 

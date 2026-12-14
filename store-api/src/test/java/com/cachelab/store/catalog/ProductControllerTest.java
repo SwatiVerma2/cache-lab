@@ -48,6 +48,7 @@ class ProductControllerTest {
         redisTemplate.delete(CacheKeys.product(42L));
         redisTemplate.delete(CacheKeys.product(7L));
         redisTemplate.delete(CacheKeys.product(8L));
+        redisTemplate.delete(CacheKeys.product(999_999L));
     }
 
     @Test
@@ -86,7 +87,22 @@ class ProductControllerTest {
         assertThat(cacheStats.snapshot().misses()).isEqualTo(1);
         assertThat(cacheStats.snapshot().hits()).isEqualTo(1);
         assertThat(redisTemplate.hasKey(key)).isTrue();
-        assertThat(redisTemplate.getExpire(key)).isBetween(1L, 600L);            // 10-minute TTL
+        assertThat(redisTemplate.getExpire(key)).isBetween(590L, 720L);          // 10 min + up to 2 min jitter
+    }
+
+    @Test
+    void missingProductIsRememberedSoMySqlIsAskedOnlyOnce() throws Exception {
+        String key = CacheKeys.product(999_999L);
+        redisTemplate.delete(key);
+        cacheStats.reset();
+
+        mockMvc.perform(get("/api/v1/products/999999")).andExpect(status().isNotFound());  // miss -> MySQL -> marker
+        mockMvc.perform(get("/api/v1/products/999999")).andExpect(status().isNotFound());  // marker -> Redis only
+
+        assertThat(cacheStats.snapshot().misses()).isEqualTo(1);
+        assertThat(cacheStats.snapshot().hits()).isEqualTo(1);
+        assertThat(redisTemplate.opsForValue().get(key)).isEqualTo("__not_found__");
+        assertThat(redisTemplate.getExpire(key)).isBetween(1L, 60L);                       // short TTL
     }
 
     @Test

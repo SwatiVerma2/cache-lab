@@ -9,7 +9,6 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
-import java.util.Optional;
 
 /**
  * The single "reception desk" for Redis. Stores Java objects as JSON text.
@@ -26,29 +25,48 @@ public class CacheClient {
     private final ObjectMapper objectMapper;          // Spring Boot's shared, pre-configured JSON mapper
     private final CacheStats cacheStats;              // hit / miss counters (lesson 1.7)
 
-    /** GET key. Full Optional = cache hit, empty Optional = cache miss (or Redis unavailable). */
-    public <T> Optional<T> get(String key, Class<T> type) {
+    /**
+     * Lesson 1.9: stored instead of JSON when MySQL said "no such row".
+     * Our cached JSON always starts with '{', so a real value can never look like this.
+     */
+    static final String NOT_FOUND_MARKER = "__not_found__";
+
+    /** GET key → HIT (value), NOT_FOUND (marker) or MISS (nothing there, unreadable, or Redis unavailable). */
+    public <T> CacheLookup<T> get(String key, Class<T> type) {
         String json;
         try {
             json = redisTemplate.opsForValue().get(key);
         } catch (DataAccessException ex) {
             log.warn("CacheClient::get::Redis unavailable, treating as miss, key={}: {}", key, ex.getMessage());
             cacheStats.recordMiss();
-            return Optional.empty();
+            return CacheLookup.miss();
         }
         if (json == null) {
             cacheStats.recordMiss();
-            return Optional.empty();
+            return CacheLookup.miss();
+        }
+        if (NOT_FOUND_MARKER.equals(json)) {
+            cacheStats.recordHit();                   // Redis answered; MySQL was spared
+            return CacheLookup.notFound();
         }
         try {
             T value = objectMapper.readValue(json, type);
             cacheStats.recordHit();
-            return Optional.of(value);
+            return CacheLookup.hit(value);
         } catch (JsonProcessingException ex) {
             // e.g. the JSON shape changed after a deploy; reloading from MySQL is always safe.
             log.warn("CacheClient::get::Unreadable cached value, treating as miss, key={}", key);
             cacheStats.recordMiss();
-            return Optional.empty();
+            return CacheLookup.miss();
+        }
+    }
+
+    /** SET key "__not_found__" EX ttl. Keep the ttl short, so a product added later shows up quickly. */
+    public void setNotFound(String key, Duration ttl) {
+        try {
+            redisTemplate.opsForValue().set(key, NOT_FOUND_MARKER, ttl);
+        } catch (DataAccessException ex) {
+            log.warn("CacheClient::setNotFound::Redis unavailable, marker not cached, key={}: {}", key, ex.getMessage());
         }
     }
 

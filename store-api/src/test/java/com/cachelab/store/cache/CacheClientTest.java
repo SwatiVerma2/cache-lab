@@ -10,7 +10,6 @@ import org.springframework.test.context.ActiveProfiles;
 
 import java.math.BigDecimal;
 import java.time.Duration;
-import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -44,9 +43,10 @@ class CacheClientTest {
         ProductResponse shoes = redShoes();
 
         cacheClient.set(KEY, shoes, Duration.ofSeconds(60));
-        Optional<ProductResponse> cached = cacheClient.get(KEY, ProductResponse.class);
+        CacheLookup<ProductResponse> cached = cacheClient.get(KEY, ProductResponse.class);
 
-        assertThat(cached).contains(shoes);
+        assertThat(cached.isHit()).isTrue();
+        assertThat(cached.value()).isEqualTo(shoes);
     }
 
     @Test
@@ -62,7 +62,7 @@ class CacheClientTest {
 
     @Test
     void missingKeyIsACacheMiss() {
-        assertThat(cacheClient.get(KEY, ProductResponse.class)).isEmpty();
+        assertThat(cacheClient.get(KEY, ProductResponse.class).isMiss()).isTrue();
     }
 
     @Test
@@ -71,14 +71,23 @@ class CacheClientTest {
 
         cacheClient.delete(KEY);
 
-        assertThat(cacheClient.get(KEY, ProductResponse.class)).isEmpty();
+        assertThat(cacheClient.get(KEY, ProductResponse.class).isMiss()).isTrue();
     }
 
     @Test
     void unreadableValueIsTreatedAsAMiss() {
         redisTemplate.opsForValue().set(KEY, "this is not json", Duration.ofSeconds(60));
 
-        assertThat(cacheClient.get(KEY, ProductResponse.class)).isEmpty();
+        assertThat(cacheClient.get(KEY, ProductResponse.class).isMiss()).isTrue();
+    }
+
+    @Test
+    void notFoundMarkerIsStoredWithAShortTtlAndRecognised() {
+        cacheClient.setNotFound(KEY, Duration.ofSeconds(60));
+
+        assertThat(redisTemplate.opsForValue().get(KEY)).isEqualTo("__not_found__");
+        assertThat(redisTemplate.getExpire(KEY)).isBetween(1L, 60L);
+        assertThat(cacheClient.get(KEY, ProductResponse.class).isNotFound()).isTrue();
     }
 
     private static ProductResponse redShoes() {
