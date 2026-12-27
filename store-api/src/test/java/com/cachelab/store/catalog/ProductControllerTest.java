@@ -2,8 +2,10 @@ package com.cachelab.store.catalog;
 
 import com.cachelab.store.cache.CacheKeys;
 import com.cachelab.store.cache.CacheStats;
+import com.cachelab.store.cache.LocalProductCache;
 import com.cachelab.store.catalog.repository.ProductRepository;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -47,6 +49,14 @@ class ProductControllerTest {
     @Autowired
     private ProductRepository productRepository;
 
+    @Autowired
+    private LocalProductCache localProductCache;
+
+    @BeforeEach
+    void emptyServerMemory() {
+        localProductCache.clear();       // every test starts with nothing in this server's memory (lesson 5.1)
+    }
+
     @AfterEach
     void cleanUp() {
         redisTemplate.delete(CacheKeys.product(42L));
@@ -80,15 +90,18 @@ class ProductControllerTest {
     }
 
     @Test
-    void firstRequestMissesSecondRequestHitsRedis() throws Exception {
+    void firstRequestMissesThenServerMemoryThenRedisAnswers() throws Exception {
         String key = CacheKeys.product(7L);
         redisTemplate.delete(key);
         cacheStats.reset();
 
-        mockMvc.perform(get("/api/v1/products/7")).andExpect(status().isOk());   // miss -> MySQL -> SET
-        mockMvc.perform(get("/api/v1/products/7")).andExpect(status().isOk());   // hit  -> Redis only
+        mockMvc.perform(get("/api/v1/products/7")).andExpect(status().isOk());   // miss -> MySQL -> Redis + memory
+        mockMvc.perform(get("/api/v1/products/7")).andExpect(status().isOk());   // server memory, Redis not asked
+        localProductCache.clear();                                                // e.g. the 5 s copy expired
+        mockMvc.perform(get("/api/v1/products/7")).andExpect(status().isOk());   // hit -> Redis
 
         assertThat(cacheStats.snapshot().misses()).isEqualTo(1);
+        assertThat(cacheStats.snapshot().localHits()).isEqualTo(1);
         assertThat(cacheStats.snapshot().hits()).isEqualTo(1);
         assertThat(redisTemplate.hasKey(key)).isTrue();
         assertThat(redisTemplate.getExpire(key)).isBetween(590L, 720L);          // 10 min + up to 2 min jitter
@@ -117,7 +130,8 @@ class ProductControllerTest {
 
         mockMvc.perform(get("/api/v1/admin/cache-stats"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.hits").value(1))
+                .andExpect(jsonPath("$.data.localHits").value(1))       // second request: server memory
+                .andExpect(jsonPath("$.data.hits").value(0))
                 .andExpect(jsonPath("$.data.misses").value(1))
                 .andExpect(jsonPath("$.data.hitRatioPercent").value(50.0));
     }

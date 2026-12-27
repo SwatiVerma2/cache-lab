@@ -5,6 +5,7 @@ import com.cachelab.store.cache.CacheKeys;
 import com.cachelab.store.cache.CacheLookup;
 import com.cachelab.store.cache.CacheStats;
 import com.cachelab.store.cache.CacheTtl;
+import com.cachelab.store.cache.LocalProductCache;
 import com.cachelab.store.catalog.dto.ProductPageResponse;
 import com.cachelab.store.catalog.dto.ProductResponse;
 import com.cachelab.store.catalog.entity.Product;
@@ -36,6 +37,7 @@ import java.util.UUID;
  * Lesson 2.1: category pages with MGET (many products, one Redis round trip).
  * Lesson 4.2: a Redis lock on a miss, so a stampede on one hot product reaches MySQL only once.
  * Lesson 4.3: pre-warm, filling Redis with products before anyone asks for them.
+ * Lesson 5.1: a small cache in this server's own memory in front of Redis (hot keys).
  */
 @Slf4j
 @Service
@@ -60,6 +62,7 @@ public class ProductServiceImpl implements ProductService {
 
     private final ProductRepository productRepository;
     private final CacheClient cacheClient;
+    private final LocalProductCache localProductCache;
     private final CacheStats cacheStats;
     private final TransactionTemplate transactionTemplate;
 
@@ -71,12 +74,20 @@ public class ProductServiceImpl implements ProductService {
      */
     @Override
     public ProductResponse getById(Long productId) {
+        // 0. Lesson 5.1: this server's own memory first. No network call at all.
+        Optional<ProductResponse> local = localProductCache.get(productId);
+        if (local.isPresent()) {
+            cacheStats.recordLocalHit();
+            return local.get();
+        }
+
         String key = CacheKeys.product(productId);
 
-        // 1. Ask Redis first.
+        // 1. Then Redis.
         CacheLookup<ProductResponse> cached = cacheClient.get(key, ProductResponse.class);
         if (cached.isHit()) {
             log.debug("ProductServiceImpl::getById::cache hit, productId={}", productId);
+            localProductCache.put(productId, cached.value());      // the next request on this server skips Redis
             return cached.value();
         }
         if (cached.isNotFound()) {
@@ -86,7 +97,10 @@ public class ProductServiceImpl implements ProductService {
         }
 
         // 2. Miss: only ONE request per product may load it from MySQL (lesson 4.2).
-        return loadOnce(productId, key);
+        //    "Not found" throws above or inside loadOnce, so only real products reach server memory.
+        ProductResponse loaded = loadOnce(productId, key);
+        localProductCache.put(productId, loaded);
+        return loaded;
     }
 
     /*
@@ -181,6 +195,9 @@ public class ProductServiceImpl implements ProductService {
 
         // 2. MySQL has committed. Remove the old copy so the next reader loads the new price.
         cacheClient.delete(CacheKeys.product(productId));
+        // Lesson 5.1: and this server's own copy. Other servers can't see this: they keep the old price
+        // until their copy expires (at most 5 s). That's the eventual-consistency price of a local cache.
+        localProductCache.evict(productId);
         log.info("ProductServiceImpl::updatePrice::price updated, cache key deleted, productId={}", productId);
         return updated;
     }

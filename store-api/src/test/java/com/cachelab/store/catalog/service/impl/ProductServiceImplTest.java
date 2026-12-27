@@ -3,6 +3,7 @@ package com.cachelab.store.catalog.service.impl;
 import com.cachelab.store.cache.CacheClient;
 import com.cachelab.store.cache.CacheLookup;
 import com.cachelab.store.cache.CacheStats;
+import com.cachelab.store.cache.LocalProductCache;
 import com.cachelab.store.catalog.dto.ProductPageResponse;
 import com.cachelab.store.catalog.dto.ProductResponse;
 import com.cachelab.store.catalog.entity.Product;
@@ -55,6 +56,9 @@ class ProductServiceImplTest {
     private CacheClient cacheClient;
 
     @Mock
+    private LocalProductCache localProductCache;     // unstubbed get(...) returns Optional.empty(): a local miss
+
+    @Mock
     private CacheStats cacheStats;
 
     @Mock
@@ -62,6 +66,16 @@ class ProductServiceImplTest {
 
     @InjectMocks
     private ProductServiceImpl productService;
+
+    @Test
+    void serverMemoryHitNeverTouchesRedisOrMySql() {
+        ProductResponse inMemory = response(42);
+        when(localProductCache.get(42L)).thenReturn(Optional.of(inMemory));
+
+        assertThat(productService.getById(42L)).isEqualTo(inMemory);
+        verify(cacheStats).recordLocalHit();
+        verifyNoInteractions(cacheClient, productRepository);                // no network call at all
+    }
 
     @Test
     void cacheHitNeverTouchesMySql() {
@@ -73,6 +87,7 @@ class ProductServiceImplTest {
 
         assertThat(result).isEqualTo(cached);
         verifyNoInteractions(productRepository);                        // MySQL was never asked
+        verify(localProductCache).put(42L, cached);                     // next time this server skips Redis
     }
 
     @Test
@@ -90,6 +105,7 @@ class ProductServiceImplTest {
         assertThat(ttl.getValue()).isBetween(Duration.ofMinutes(10), Duration.ofMinutes(12)); // 10 min + jitter
         verify(cacheStats).recordDbLoad();
         verify(cacheClient).unlock(eq(LOCK_42), anyString());                             // lock released
+        verify(localProductCache).put(42L, result);                                       // and kept in memory
     }
 
     @Test
@@ -139,6 +155,7 @@ class ProductServiceImplTest {
         verify(cacheClient).setNotFound(KEY_999999, Duration.ofSeconds(60));   // marker for 60 s
         verify(cacheClient, never()).set(anyString(), any(), any());          // no product copy
         verify(cacheClient).unlock(eq(LOCK_999999), anyString());             // released even on a 404
+        verify(localProductCache, never()).put(any(), any());                 // "not found" stays in Redis only
     }
 
     @Test
@@ -161,9 +178,10 @@ class ProductServiceImplTest {
         ProductResponse result = productService.updatePrice(42L, new BigDecimal("4999.00"));
 
         assertThat(result.price()).isEqualByComparingTo("4999.00");
-        InOrder order = inOrder(productRepository, cacheClient);
+        InOrder order = inOrder(productRepository, cacheClient, localProductCache);
         order.verify(productRepository).updatePrice(42L, new BigDecimal("4999.00"));   // 1. MySQL
         order.verify(cacheClient).delete(KEY_42);                                     // 2. then Redis
+        order.verify(localProductCache).evict(42L);                                   // 3. and this server's copy
         verify(cacheClient, never()).set(anyString(), any(), any());                  // deleted, not overwritten
     }
 

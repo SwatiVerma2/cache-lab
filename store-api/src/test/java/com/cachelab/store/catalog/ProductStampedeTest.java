@@ -2,6 +2,7 @@ package com.cachelab.store.catalog;
 
 import com.cachelab.store.cache.CacheKeys;
 import com.cachelab.store.cache.CacheStats;
+import com.cachelab.store.cache.LocalProductCache;
 import com.cachelab.store.catalog.dto.ProductResponse;
 import com.cachelab.store.catalog.service.ProductService;
 import org.junit.jupiter.api.AfterEach;
@@ -41,6 +42,9 @@ class ProductStampedeTest {
     @Autowired
     private StringRedisTemplate redisTemplate;
 
+    @Autowired
+    private LocalProductCache localProductCache;
+
     @AfterEach
     void cleanUp() {
         redisTemplate.delete(List.of(CacheKeys.product(PRODUCT_ID), CacheKeys.productLock(PRODUCT_ID)));
@@ -49,6 +53,7 @@ class ProductStampedeTest {
     @Test
     void manySimultaneousMissesLoadMySqlOnlyOnce() throws Exception {
         redisTemplate.delete(CacheKeys.product(PRODUCT_ID));          // the hot key just disappeared
+        localProductCache.clear();                                     // and no server-memory copy either
         cacheStats.reset();
 
         ExecutorService pool = Executors.newFixedThreadPool(THREADS);

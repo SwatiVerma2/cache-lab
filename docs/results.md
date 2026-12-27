@@ -59,3 +59,19 @@ wait for the log line `pre-warmed N products in X ms`, then run.
   in a cold run anyway. Most cold misses come from the 20% of traffic spread over all 100,000 products.
 - Pre-warming everything should bring the cold run close to the warm one, at the cost of warm-up time and Redis memory.
   That trade-off is why real shops warm only what they know will be hot.
+
+## Server memory in front of Redis (lesson 5.1, hot keys)
+
+k6 script: `load/01-product-page.js`. Run it twice after a restart and use the second (warm) run, like 1.11 warm.
+
+| Run | Lesson | req/s | p95 | p99 | Server memory hits | Redis hits | Misses | Redis commands/s | MySQL SELECTs/s |
+|---|---|---|---|---|---|---|---|---|---|
+| Redis only, warm | 1.11 | 38,259 | | | – | | 4,478 | | 87 |
+| Server memory + Redis, warm | 5.1 | | | | | | | | |
+
+### Notes
+- Server memory keeps a product 5 s and at most 10,000 products. Popular products are read many times every 5 s,
+  so most of their reads should never reach Redis: watch "Redis commands/s" drop.
+- The 1.11 row has no Redis command count (run.sh didn't measure it then). For a fair comparison, check out the
+  commit before 5.1, run warm once, and fill it in.
+- Staleness: a price change on another server shows here only after this server's copy expires (≤ 5 s).

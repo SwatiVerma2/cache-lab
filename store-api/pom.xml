@@ -41,6 +41,12 @@
             <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
 
+        <!-- Lesson 5.1: Caffeine, a fast in-memory cache inside each app server (version comes from the Boot parent) -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
+
         <!-- @Valid, @NotNull, @Positive ... on request DTOs -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
