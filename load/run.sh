@@ -18,6 +18,9 @@ if ! curl -sf "$APP_URL/health" > /dev/null; then
     exit 1
 fi
 
+# Lesson 1.11: start the app's hit/miss counters from zero, so they cover only this test.
+curl -sf -X POST "$APP_URL/api/v1/admin/cache-stats/reset" > /dev/null
+
 selects_before=$(mysql_counter Com_select)
 questions_before=$(mysql_counter Questions)
 start=$(date +%s)
@@ -33,4 +36,10 @@ echo
 echo "================ MySQL during this test (${seconds}s) ================"
 echo "SELECT queries      : ${selects}  (~$(( selects / seconds ))/s)"
 echo "All statements      : ${questions}  (~$(( questions / seconds ))/s)  <- includes transaction housekeeping"
+
+echo "================ Cache during this test ================"
+curl -sf "$APP_URL/api/v1/admin/cache-stats" | python3 -I -c '
+import json, sys
+s = json.load(sys.stdin)["data"]
+print("Hits {:,}   Misses {:,}   Hit ratio {}%".format(s["hits"], s["misses"], s["hitRatioPercent"]))'
 echo "Copy the numbers into ~/Desktop/cache-lab/docs/results.md"

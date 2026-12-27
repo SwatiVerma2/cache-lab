@@ -99,3 +99,73 @@ DBSIZE
 ```
 `FLUSHDB` empties **only the current database** (1). Expected: `OK`, then `0`.
 Never use `FLUSHALL`: it empties every database in Redis.
+
+---
+
+## Lesson 1.10: LRU eviction (giving Redis a memory limit)
+
+Run these in `redis-cli` (no `-n`: memory settings belong to the whole Redis server, not one drawer).
+
+### 1. Look at the current settings
+```
+CONFIG GET maxmemory
+CONFIG GET maxmemory-policy
+CONFIG GET maxmemory-samples
+INFO memory
+```
+Expected: `maxmemory 0` (no limit), `noeviction`, `5`, and `used_memory_human` around 1.5M.
+With no limit, Redis just keeps growing until the machine runs out of memory.
+
+### 2. Set a 10 MB limit and an LRU policy
+```
+CONFIG SET maxmemory 10mb
+CONFIG SET maxmemory-policy volatile-lru
+```
+One cached product takes about 500 bytes, so 10 MB holds roughly 16,000 of our 100,000 products.
+
+Why `volatile-lru` and not `allkeys-lru`?
+- `allkeys-lru`: any key can be evicted. Right for a Redis used **only** as a cache.
+- `volatile-lru`: only keys **with a TTL** can be evicted. Your local Redis also holds another app's key in drawer 0 with no TTL; nobody reads it, so `allkeys-lru` would evict it early. All our cache keys have a TTL, so for them both policies behave the same.
+
+### 3. Fill Redis beyond the limit (terminal 2, app running)
+```
+cd ~/Desktop/cache-lab/load && ./run.sh 01-product-page.js
+./check-lru.sh
+```
+Look at `evicted_keys` (above 0 means LRU did its job) and compare how many popular vs unpopular products are still cached.
+
+### 4. Put the settings back
+```
+CONFIG SET maxmemory 0
+CONFIG SET maxmemory-policy noeviction
+```
+`CONFIG SET` changes the running Redis only. It isn't saved to the config file, so a Redis restart also brings back the old settings.
+
+---
+
+# Phase 2: Redis commands in real features
+
+## Lesson 2.1: `MGET`, many keys in one round trip
+
+Run in `redis-cli -n 1` (or Redis Insight's CLI after `SELECT 1`).
+
+```
+SET demo:a "apple" EX 300
+SET demo:b "banana" EX 300
+MGET demo:a demo:missing demo:b
+```
+Expected:
+```
+1) "apple"
+2) (nil)
+3) "banana"
+```
+- One answer per key, **in the same order** as the keys you asked for.
+- A missing key gives `(nil)` in its slot; the other keys still come back.
+- `MSET demo:c "cherry" demo:d "date"` stores many keys at once, but it **can't set a TTL**. That's why the app
+  stores many products with a pipeline of `SET ... EX` commands instead.
+
+Clean up:
+```
+DEL demo:a demo:b demo:c demo:d
+```
