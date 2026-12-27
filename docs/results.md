@@ -27,3 +27,16 @@ k6 script: `load/01-product-page.js` (50 virtual users, 50 s, 80% of traffic on 
   from 14,388/s to 87/s (−99.4%). The 4,478 misses are roughly the products the cold run never touched
   (100,000 − 95,439 ≈ 4,561).
 - Latency (avg, p95, p99) for the 1.11 runs: to be copied from the k6 summary.
+
+## Cache stampede on one hot product (phase 4)
+
+k6 script: `load/02-stampede.js` (50 readers on product 42 for 30 s; its price changes every 2 s, and each change deletes the key)
+
+| Run | Lesson | Price updates (key deletes) | Misses | Misses per delete | MySQL SELECTs | read p95 | read p99 |
+|---|---|---|---|---|---|---|---|
+| No protection | 4.1 | | | | | | |
+| With a Redis lock | 4.2 | | | | | | |
+
+### Notes
+- Misses per delete = misses ÷ price updates. Each miss is one MySQL SELECT for the same row.
+- MySQL SELECTs ≈ misses + price updates, because every update also reads the row back once.
