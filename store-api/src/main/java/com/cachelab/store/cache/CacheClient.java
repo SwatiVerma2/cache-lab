@@ -5,10 +5,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.connection.StringRedisConnection;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * The single "reception desk" for Redis. Stores Java objects as JSON text.
@@ -41,6 +48,31 @@ public class CacheClient {
             cacheStats.recordMiss();
             return CacheLookup.miss();
         }
+        return toLookup(key, json, type);
+    }
+
+    /**
+     * Lesson 2.1: MGET key1 key2 ... in ONE round trip.
+     * Returns one answer per key, in the same order as the keys. If Redis is unavailable, every key is a miss.
+     */
+    public <T> List<CacheLookup<T>> getAll(List<String> keys, Class<T> type) {
+        List<String> values;
+        try {
+            values = redisTemplate.opsForValue().multiGet(keys);
+        } catch (DataAccessException ex) {
+            log.warn("CacheClient::getAll::Redis unavailable, treating {} keys as misses: {}", keys.size(), ex.getMessage());
+            values = null;
+        }
+        List<CacheLookup<T>> results = new ArrayList<>(keys.size());
+        for (int i = 0; i < keys.size(); i++) {
+            String json = values == null ? null : values.get(i);    // MGET returns null for a missing key
+            results.add(toLookup(keys.get(i), json, type));
+        }
+        return results;
+    }
+
+    /** Turns what Redis returned for one key into HIT / NOT_FOUND / MISS, and counts it. */
+    private <T> CacheLookup<T> toLookup(String key, String json, Class<T> type) {
         if (json == null) {
             cacheStats.recordMiss();
             return CacheLookup.miss();
@@ -79,6 +111,31 @@ public class CacheClient {
             log.warn("CacheClient::set::Could not convert value to JSON, key={}", key);
         } catch (DataAccessException ex) {
             log.warn("CacheClient::set::Redis unavailable, value not cached, key={}: {}", key, ex.getMessage());
+        }
+    }
+
+    /**
+     * Lesson 2.1: store many values in ONE round trip, each with its own TTL.
+     * MSET can't set a TTL, so instead we send one SET ... EX per key down a PIPELINE:
+     * all commands go out together, and all replies come back together.
+     */
+    public void setAll(Map<String, ?> values, Supplier<Duration> ttlPerKey) {
+        Map<String, String> jsonByKey = new LinkedHashMap<>();
+        values.forEach((key, value) -> {
+            try {
+                jsonByKey.put(key, objectMapper.writeValueAsString(value));
+            } catch (JsonProcessingException ex) {
+                log.warn("CacheClient::setAll::Could not convert value to JSON, key={}", key);
+            }
+        });
+        try {
+            redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+                StringRedisConnection redis = (StringRedisConnection) connection;
+                jsonByKey.forEach((key, json) -> redis.setEx(key, ttlPerKey.get().toSeconds(), json));
+                return null;                          // replies are collected by executePipelined
+            });
+        } catch (DataAccessException ex) {
+            log.warn("CacheClient::setAll::Redis unavailable, {} values not cached: {}", jsonByKey.size(), ex.getMessage());
         }
     }
 

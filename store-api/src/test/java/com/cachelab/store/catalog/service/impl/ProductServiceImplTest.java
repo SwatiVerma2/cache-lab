@@ -2,6 +2,7 @@ package com.cachelab.store.catalog.service.impl;
 
 import com.cachelab.store.cache.CacheClient;
 import com.cachelab.store.cache.CacheLookup;
+import com.cachelab.store.catalog.dto.ProductPageResponse;
 import com.cachelab.store.catalog.dto.ProductResponse;
 import com.cachelab.store.catalog.entity.Product;
 import com.cachelab.store.catalog.exception.ProductNotFoundException;
@@ -13,11 +14,14 @@ import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.Pageable;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -123,6 +127,63 @@ class ProductServiceImplTest {
         assertThatThrownBy(() -> productService.updatePrice(999_999L, BigDecimal.TEN))
                 .isInstanceOf(ProductNotFoundException.class);
         verify(cacheClient, never()).delete(anyString());
+    }
+
+    @Test
+    void categoryPageFullyInRedisNeverLoadsProductRows() {
+        when(productRepository.findIdsByCategory(eq("phones"), any(Pageable.class))).thenReturn(List.of(2L, 10L));
+        when(cacheClient.getAll(List.of(key(2), key(10)), ProductResponse.class))
+                .thenReturn(List.of(CacheLookup.hit(response(2)), CacheLookup.hit(response(10))));
+
+        ProductPageResponse page = productService.listByCategory("phones", 0, 20);
+
+        assertThat(page.items()).extracting(ProductResponse::id).containsExactly(2L, 10L);
+        verify(productRepository, never()).findAllById(any());          // no product rows from MySQL
+        verify(cacheClient, never()).setAll(any(), any());
+    }
+
+    @Test
+    void categoryPageLoadsOnlyTheMissingProductsInOneQuery() {
+        when(productRepository.findIdsByCategory(eq("phones"), any(Pageable.class))).thenReturn(List.of(2L, 10L, 18L));
+        when(cacheClient.getAll(List.of(key(2), key(10), key(18)), ProductResponse.class))
+                .thenReturn(List.of(CacheLookup.hit(response(2)), CacheLookup.miss(), CacheLookup.notFound()));
+        // MySQL may return rows in any order; the page must still follow the id order.
+        when(productRepository.findAllById(List.of(10L, 18L))).thenReturn(List.of(row(18), row(10)));
+
+        ProductPageResponse page = productService.listByCategory("phones", 0, 20);
+
+        assertThat(page.items()).extracting(ProductResponse::id).containsExactly(2L, 10L, 18L);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, ?>> cachedNow = ArgumentCaptor.forClass(Map.class);
+        verify(cacheClient).setAll(cachedNow.capture(), any());
+        assertThat(cachedNow.getValue()).containsOnlyKeys(key(10), key(18));   // only the misses are stored
+    }
+
+    @Test
+    void emptyCategoryPageDoesNotTouchRedis() {
+        when(productRepository.findIdsByCategory(eq("toys"), any(Pageable.class))).thenReturn(List.of());
+
+        assertThat(productService.listByCategory("toys", 0, 20).items()).isEmpty();
+        verifyNoInteractions(cacheClient);
+    }
+
+    private static String key(long id) {
+        return "store:product:v1:" + id;
+    }
+
+    private static ProductResponse response(long id) {
+        return new ProductResponse(id, "Phone #" + id, "phones", new BigDecimal("999.00"), 10, "From Redis");
+    }
+
+    private static Product row(long id) {
+        Product product = new Product();
+        product.setId(id);
+        product.setName("Phone #" + id);
+        product.setCategory("phones");
+        product.setPrice(new BigDecimal("999.00"));
+        product.setStock(10);
+        product.setDescription("From MySQL");
+        return product;
     }
 
     /** The fake TransactionTemplate simply runs the block it is given (no real transaction in a unit test). */

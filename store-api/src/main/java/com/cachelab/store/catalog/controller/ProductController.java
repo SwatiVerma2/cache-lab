@@ -1,5 +1,7 @@
 package com.cachelab.store.catalog.controller;
 
+import com.cachelab.store.catalog.dto.ProductListRequest;
+import com.cachelab.store.catalog.dto.ProductPageResponse;
 import com.cachelab.store.catalog.dto.ProductResponse;
 import com.cachelab.store.catalog.dto.UpdatePriceRequest;
 import com.cachelab.store.catalog.service.ProductService;
@@ -32,6 +34,19 @@ public class ProductController {
         log.debug("ProductController::getById::productId={}", productId);
         ProductResponse product = productService.getById(productId);
         return ResponseEntity.ok(new ApiResponse<>(product));
+    }
+
+    /*
+     * Lesson 2.1: one page of a category, e.g. GET /api/v1/products?category=phones&page=0&size=20.
+     * Public like the product page. The query parameters are bound into ProductListRequest and validated.
+     */
+    @GetMapping
+    public ResponseEntity<ApiResponse<ProductPageResponse>> listByCategory(@Valid ProductListRequest request) {
+        log.debug("ProductController::listByCategory::category={}, page={}, size={}",
+                request.category(), request.page(), request.size());
+        ProductPageResponse page = productService.listByCategory(
+                request.category(), request.pageOrDefault(), request.sizeOrDefault());
+        return ResponseEntity.ok(new ApiResponse<>(page));
     }
 
     /*

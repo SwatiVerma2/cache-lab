@@ -10,6 +10,8 @@ import org.springframework.test.context.ActiveProfiles;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -21,6 +23,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class CacheClientTest {
 
     private static final String KEY = CacheKeys.product(900_001L);
+    private static final String KEY_2 = CacheKeys.product(900_002L);
+    private static final String KEY_3 = CacheKeys.product(900_003L);
 
     @Autowired
     private CacheClient cacheClient;
@@ -30,7 +34,32 @@ class CacheClientTest {
 
     @AfterEach
     void cleanUp() {
-        redisTemplate.delete(KEY);
+        redisTemplate.delete(List.of(KEY, KEY_2, KEY_3));
+    }
+
+    @Test
+    void getAllReturnsOneAnswerPerKeyInTheSameOrder() {
+        cacheClient.set(KEY, redShoes(), Duration.ofSeconds(60));
+        cacheClient.setNotFound(KEY_3, Duration.ofSeconds(60));
+
+        List<CacheLookup<ProductResponse>> results =
+                cacheClient.getAll(List.of(KEY, KEY_2, KEY_3), ProductResponse.class);   // one MGET
+
+        assertThat(results).extracting(CacheLookup::result)
+                .containsExactly(CacheLookup.Result.HIT, CacheLookup.Result.MISS, CacheLookup.Result.NOT_FOUND);
+        assertThat(results.get(0).value()).isEqualTo(redShoes());
+    }
+
+    @Test
+    void setAllStoresEveryValueWithATtl() {
+        ProductResponse blueShoes = new ProductResponse(900_002L, "Blue shoes", "footwear",
+                new BigDecimal("1499.00"), 5, "Test product");
+
+        cacheClient.setAll(Map.of(KEY, redShoes(), KEY_2, blueShoes), () -> Duration.ofSeconds(60));   // one pipeline
+
+        assertThat(cacheClient.get(KEY_2, ProductResponse.class).value()).isEqualTo(blueShoes);
+        assertThat(redisTemplate.getExpire(KEY)).isBetween(1L, 60L);
+        assertThat(redisTemplate.getExpire(KEY_2)).isBetween(1L, 60L);
     }
 
     @Test
