@@ -41,5 +41,6 @@ echo "================ Cache during this test ================"
 curl -sf "$APP_URL/api/v1/admin/cache-stats" | python3 -I -c '
 import json, sys
 s = json.load(sys.stdin)["data"]
-print("Hits {:,}   Misses {:,}   Hit ratio {}%".format(s["hits"], s["misses"], s["hitRatioPercent"]))'
+print("Hits {:,}   Misses {:,}   Hit ratio {}%".format(s["hits"], s["misses"], s["hitRatioPercent"]))
+print("Loads from MySQL {:,}  <- lesson 4.2: actual MySQL reads to fill the cache".format(s.get("dbLoads", 0)))'
 echo "Copy the numbers into ~/Desktop/cache-lab/docs/results.md"

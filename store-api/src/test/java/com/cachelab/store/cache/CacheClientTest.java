@@ -25,6 +25,7 @@ class CacheClientTest {
     private static final String KEY = CacheKeys.product(900_001L);
     private static final String KEY_2 = CacheKeys.product(900_002L);
     private static final String KEY_3 = CacheKeys.product(900_003L);
+    private static final String LOCK = CacheKeys.productLock(900_001L);
 
     @Autowired
     private CacheClient cacheClient;
@@ -32,9 +33,12 @@ class CacheClientTest {
     @Autowired
     private StringRedisTemplate redisTemplate;   // used only to peek at what was really stored
 
+    @Autowired
+    private CacheStats cacheStats;
+
     @AfterEach
     void cleanUp() {
-        redisTemplate.delete(List.of(KEY, KEY_2, KEY_3));
+        redisTemplate.delete(List.of(KEY, KEY_2, KEY_3, LOCK));
     }
 
     @Test
@@ -117,6 +121,37 @@ class CacheClientTest {
         assertThat(redisTemplate.opsForValue().get(KEY)).isEqualTo("__not_found__");
         assertThat(redisTemplate.getExpire(KEY)).isBetween(1L, 60L);
         assertThat(cacheClient.get(KEY, ProductResponse.class).isNotFound()).isTrue();
+    }
+
+    @Test
+    void onlyOneCallerGetsTheLockAndItHasATtl() {
+        assertThat(cacheClient.tryLock(LOCK, "token-a", Duration.ofSeconds(5))).isTrue();    // SET NX EX: free
+        assertThat(cacheClient.tryLock(LOCK, "token-b", Duration.ofSeconds(5))).isFalse();   // already held
+
+        assertThat(redisTemplate.opsForValue().get(LOCK)).isEqualTo("token-a");
+        assertThat(redisTemplate.getExpire(LOCK)).isBetween(1L, 5L);                         // frees itself
+        assertThat(LOCK).isEqualTo("store:lock:product:v1:900001");
+    }
+
+    @Test
+    void unlockReleasesOnlyYourOwnLock() {
+        cacheClient.tryLock(LOCK, "token-a", Duration.ofSeconds(5));
+
+        cacheClient.unlock(LOCK, "token-b");                                   // not the owner: nothing happens
+        assertThat(redisTemplate.hasKey(LOCK)).isTrue();
+
+        cacheClient.unlock(LOCK, "token-a");                                   // the owner: lock removed
+        assertThat(redisTemplate.hasKey(LOCK)).isFalse();
+        assertThat(cacheClient.tryLock(LOCK, "token-b", Duration.ofSeconds(5))).isTrue();
+    }
+
+    @Test
+    void recheckReadsTheValueWithoutCountingAgain() {
+        cacheClient.set(KEY, redShoes(), Duration.ofSeconds(60));
+        cacheStats.reset();
+
+        assertThat(cacheClient.recheck(KEY, ProductResponse.class).value()).isEqualTo(redShoes());
+        assertThat(cacheStats.snapshot().lookups()).isZero();
     }
 
     private static ProductResponse redShoes() {

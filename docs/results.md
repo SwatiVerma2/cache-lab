@@ -32,11 +32,30 @@ k6 script: `load/01-product-page.js` (50 virtual users, 50 s, 80% of traffic on 
 
 k6 script: `load/02-stampede.js` (50 readers on product 42 for 30 s; its price changes every 2 s, and each change deletes the key)
 
-| Run | Lesson | Price updates (key deletes) | Misses | Misses per delete | MySQL SELECTs | read p95 | read p99 |
-|---|---|---|---|---|---|---|---|
-| No protection | 4.1 | | | | | | |
-| With a Redis lock | 4.2 | | | | | | |
+| Run | Lesson | Price updates (key deletes) | Misses | Loads from MySQL | MySQL loads per delete | MySQL SELECTs | read p95 | read p99 |
+|---|---|---|---|---|---|---|---|---|
+| No protection | 4.1 | | | | | | | |
+| With a Redis lock | 4.2 | | | | | | | |
 
 ### Notes
-- Misses per delete = misses ÷ price updates. Each miss is one MySQL SELECT for the same row.
+- MySQL loads per delete = loads from MySQL ÷ price updates. Without the lock, every miss is a load.
+- With the lock, misses stay high (every waiting request still missed first), but loads should be about 1 per delete.
 - MySQL SELECTs ≈ misses + price updates, because every update also reads the row back once.
+
+## Pre-warm after a restart (lesson 4.3)
+
+k6 script: `load/01-product-page.js` (same as 1.11). Before each run: flush Redis drawer 1, restart the app,
+wait for the log line `pre-warmed N products in X ms`, then run.
+
+| Run | Lesson | Products pre-warmed | Warm-up time | Redis memory after warm-up | req/s | Cache hit ratio | Misses | MySQL SELECTs/s |
+|---|---|---|---|---|---|---|---|---|
+| Cold, no pre-warm | 1.11 | 0 | – | – | 30,818 | 93.8% | 95,439 | 1,908 |
+| Pre-warm the popular products | 4.3 | 1,000 | | | | | | |
+| Pre-warm everything | 4.3 | 100,000 | | | | | | |
+| Warm (second run) | 1.11 | – | – | – | 38,259 | 99.8% | 4,478 | 87 |
+
+### Notes
+- Pre-warming 1,000 products can save at most ~1,000 misses in this test: each popular product misses only once
+  in a cold run anyway. Most cold misses come from the 20% of traffic spread over all 100,000 products.
+- Pre-warming everything should bring the cold run close to the warm one, at the cost of warm-up time and Redis memory.
+  That trade-off is why real shops warm only what they know will be hot.

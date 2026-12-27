@@ -40,15 +40,37 @@ public class CacheClient {
 
     /** GET key → HIT (value), NOT_FOUND (marker) or MISS (nothing there, unreadable, or Redis unavailable). */
     public <T> CacheLookup<T> get(String key, Class<T> type) {
+        CacheLookup<T> lookup = read(key, type);
+        record(lookup);
+        return lookup;
+    }
+
+    /**
+     * Lesson 4.2: the same GET, but NOT counted in the hit/miss stats.
+     * Used to look again after waiting for a lock: the request was already counted once, as a miss.
+     */
+    public <T> CacheLookup<T> recheck(String key, Class<T> type) {
+        return read(key, type);
+    }
+
+    private <T> CacheLookup<T> read(String key, Class<T> type) {
         String json;
         try {
             json = redisTemplate.opsForValue().get(key);
         } catch (DataAccessException ex) {
             log.warn("CacheClient::get::Redis unavailable, treating as miss, key={}: {}", key, ex.getMessage());
-            cacheStats.recordMiss();
             return CacheLookup.miss();
         }
         return toLookup(key, json, type);
+    }
+
+    /** A "not found" marker counts as a hit: Redis answered and MySQL was spared. */
+    private void record(CacheLookup<?> lookup) {
+        if (lookup.isMiss()) {
+            cacheStats.recordMiss();
+        } else {
+            cacheStats.recordHit();
+        }
     }
 
     /**
@@ -66,30 +88,60 @@ public class CacheClient {
         List<CacheLookup<T>> results = new ArrayList<>(keys.size());
         for (int i = 0; i < keys.size(); i++) {
             String json = values == null ? null : values.get(i);    // MGET returns null for a missing key
-            results.add(toLookup(keys.get(i), json, type));
+            CacheLookup<T> lookup = toLookup(keys.get(i), json, type);
+            record(lookup);
+            results.add(lookup);
         }
         return results;
     }
 
-    /** Turns what Redis returned for one key into HIT / NOT_FOUND / MISS, and counts it. */
+    /** Turns what Redis returned for one key into HIT / NOT_FOUND / MISS. */
     private <T> CacheLookup<T> toLookup(String key, String json, Class<T> type) {
         if (json == null) {
-            cacheStats.recordMiss();
             return CacheLookup.miss();
         }
         if (NOT_FOUND_MARKER.equals(json)) {
-            cacheStats.recordHit();                   // Redis answered; MySQL was spared
             return CacheLookup.notFound();
         }
         try {
-            T value = objectMapper.readValue(json, type);
-            cacheStats.recordHit();
-            return CacheLookup.hit(value);
+            return CacheLookup.hit(objectMapper.readValue(json, type));
         } catch (JsonProcessingException ex) {
             // e.g. the JSON shape changed after a deploy; reloading from MySQL is always safe.
             log.warn("CacheClient::get::Unreadable cached value, treating as miss, key={}", key);
-            cacheStats.recordMiss();
             return CacheLookup.miss();
+        }
+    }
+
+    /**
+     * Lesson 4.2: SET lockKey token NX EX ttl.
+     * NX = "only if the key doesn't exist yet", so only ONE caller can get it. EX = it frees itself after ttl,
+     * so a request that crashes while holding it can't block everyone forever.
+     * Returns true when we now hold the lock. If Redis is unavailable we also return true: then every request
+     * goes to MySQL, exactly like before the lock existed (golden rule: the cache never blocks a page).
+     */
+    public boolean tryLock(String lockKey, String token, Duration ttl) {
+        try {
+            return Boolean.TRUE.equals(redisTemplate.opsForValue().setIfAbsent(lockKey, token, ttl));
+        } catch (DataAccessException ex) {
+            log.warn("CacheClient::tryLock::Redis unavailable, continuing without a lock, key={}: {}", lockKey, ex.getMessage());
+            return true;
+        }
+    }
+
+    /**
+     * Lesson 4.2: release the lock, but only if it's still ours (the token matches).
+     * If our MySQL read took longer than the lock's TTL, the lock may already belong to someone else,
+     * and deleting it would let a third request in.
+     * GET, compare, then DEL is two commands, so there's a tiny gap between them; the fully safe version runs
+     * both in one Lua script. Here the worst case of that gap is one extra MySQL read.
+     */
+    public void unlock(String lockKey, String token) {
+        try {
+            if (token.equals(redisTemplate.opsForValue().get(lockKey))) {
+                redisTemplate.delete(lockKey);
+            }
+        } catch (DataAccessException ex) {
+            log.warn("CacheClient::unlock::Redis unavailable, lock will expire by itself, key={}: {}", lockKey, ex.getMessage());
         }
     }
 

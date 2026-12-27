@@ -19,4 +19,9 @@ public final class CacheKeys {
     public static String product(Long productId) {
         return String.join(SEPARATOR, APP, "product", PRODUCT_VERSION, String.valueOf(productId));
     }
+
+    /** Lesson 4.2: the lock that lets only one request load this product from MySQL, e.g. store:lock:product:v1:42 */
+    public static String productLock(Long productId) {
+        return String.join(SEPARATOR, APP, "lock", "product", PRODUCT_VERSION, String.valueOf(productId));
+    }
 }

@@ -18,6 +18,12 @@ public class CacheStats {
     private final LongAdder hits = new LongAdder();
     private final LongAdder misses = new LongAdder();
 
+    /*
+     * Lesson 4.2: misses alone can't show the lock working. With the lock, many requests still MISS at the same
+     * moment, but only one of them reads MySQL; the rest wait and get the cached copy. So we count MySQL reads too.
+     */
+    private final LongAdder dbLoads = new LongAdder();
+
     public void recordHit() {
         hits.increment();
     }
@@ -26,16 +32,22 @@ public class CacheStats {
         misses.increment();
     }
 
+    /** One query to MySQL to fill the cache (one product, or one batch for a category page). */
+    public void recordDbLoad() {
+        dbLoads.increment();
+    }
+
     public CacheStatsResponse snapshot() {
         long hitCount = hits.sum();
         long missCount = misses.sum();
         long lookups = hitCount + missCount;
         double ratio = lookups == 0 ? 0 : Math.round(hitCount * PERCENT * 10 / lookups) / 10.0;   // one decimal
-        return new CacheStatsResponse(hitCount, missCount, lookups, ratio);
+        return new CacheStatsResponse(hitCount, missCount, lookups, ratio, dbLoads.sum());
     }
 
     public void reset() {
         hits.reset();
         misses.reset();
+        dbLoads.reset();
     }
 }

@@ -2,6 +2,7 @@ package com.cachelab.store.catalog.service.impl;
 
 import com.cachelab.store.cache.CacheClient;
 import com.cachelab.store.cache.CacheLookup;
+import com.cachelab.store.cache.CacheStats;
 import com.cachelab.store.catalog.dto.ProductPageResponse;
 import com.cachelab.store.catalog.dto.ProductResponse;
 import com.cachelab.store.catalog.entity.Product;
@@ -44,12 +45,17 @@ class ProductServiceImplTest {
 
     private static final String KEY_42 = "store:product:v1:42";
     private static final String KEY_999999 = "store:product:v1:999999";
+    private static final String LOCK_42 = "store:lock:product:v1:42";
+    private static final String LOCK_999999 = "store:lock:product:v1:999999";
 
     @Mock
     private ProductRepository productRepository;
 
     @Mock
     private CacheClient cacheClient;
+
+    @Mock
+    private CacheStats cacheStats;
 
     @Mock
     private TransactionTemplate transactionTemplate;
@@ -72,6 +78,8 @@ class ProductServiceImplTest {
     @Test
     void cacheMissLoadsFromMySqlAndFillsTheCacheWithAJitteredTtl() {
         when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.miss());
+        when(cacheClient.tryLock(eq(LOCK_42), anyString(), any())).thenReturn(true);      // we get the lock
+        when(cacheClient.recheck(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.miss());
         when(productRepository.findById(42L)).thenReturn(Optional.of(product42()));
 
         ProductResponse result = productService.getById(42L);
@@ -80,17 +88,57 @@ class ProductServiceImplTest {
         ArgumentCaptor<Duration> ttl = ArgumentCaptor.forClass(Duration.class);
         verify(cacheClient).set(eq(KEY_42), eq(result), ttl.capture());
         assertThat(ttl.getValue()).isBetween(Duration.ofMinutes(10), Duration.ofMinutes(12)); // 10 min + jitter
+        verify(cacheStats).recordDbLoad();
+        verify(cacheClient).unlock(eq(LOCK_42), anyString());                             // lock released
+    }
+
+    @Test
+    void lockHolderSkipsMySqlIfTheCacheWasFilledMeanwhile() {
+        ProductResponse cached = response(42);
+        when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.miss());
+        when(cacheClient.tryLock(eq(LOCK_42), anyString(), any())).thenReturn(true);
+        when(cacheClient.recheck(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.hit(cached)); // double check
+
+        assertThat(productService.getById(42L)).isEqualTo(cached);
+        verifyNoInteractions(productRepository);
+        verify(cacheClient).unlock(eq(LOCK_42), anyString());
+    }
+
+    @Test
+    void requestWithoutTheLockWaitsAndGetsTheWinnersCopy() {
+        ProductResponse filledByWinner = response(42);
+        when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.miss());
+        when(cacheClient.tryLock(eq(LOCK_42), anyString(), any())).thenReturn(false);     // someone else holds it
+        when(cacheClient.recheck(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.hit(filledByWinner));
+
+        assertThat(productService.getById(42L)).isEqualTo(filledByWinner);
+        verifyNoInteractions(productRepository);                                          // MySQL never asked
+        verify(cacheClient, never()).unlock(anyString(), anyString());                    // not ours to release
+    }
+
+    @Test
+    void requestGivesUpWaitingAndLoadsMySqlItself() {
+        when(cacheClient.get(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.miss());
+        when(cacheClient.tryLock(eq(LOCK_42), anyString(), any())).thenReturn(false);     // lock never free
+        when(cacheClient.recheck(KEY_42, ProductResponse.class)).thenReturn(CacheLookup.miss()); // never filled
+        when(productRepository.findById(42L)).thenReturn(Optional.of(product42()));
+
+        assertThat(productService.getById(42L).name()).isEqualTo("Premium Phone #42");    // page still works
+        verify(productRepository).findById(42L);
     }
 
     @Test
     void missingProductIsRememberedForAShortTime() {
         when(cacheClient.get(KEY_999999, ProductResponse.class)).thenReturn(CacheLookup.miss());
+        when(cacheClient.tryLock(eq(LOCK_999999), anyString(), any())).thenReturn(true);
+        when(cacheClient.recheck(KEY_999999, ProductResponse.class)).thenReturn(CacheLookup.miss());
         when(productRepository.findById(999_999L)).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> productService.getById(999_999L))
                 .isInstanceOf(ProductNotFoundException.class);
         verify(cacheClient).setNotFound(KEY_999999, Duration.ofSeconds(60));   // marker for 60 s
         verify(cacheClient, never()).set(anyString(), any(), any());          // no product copy
+        verify(cacheClient).unlock(eq(LOCK_999999), anyString());             // released even on a 404
     }
 
     @Test
@@ -165,6 +213,26 @@ class ProductServiceImplTest {
 
         assertThat(productService.listByCategory("toys", 0, 20).items()).isEmpty();
         verifyNoInteractions(cacheClient);
+    }
+
+    @Test
+    void prewarmLoadsTheProductsInOneQueryAndCachesThemAll() {
+        when(productRepository.findAllById(List.of(1L, 2L, 3L))).thenReturn(List.of(row(1), row(2)));   // 3 doesn't exist
+
+        int warmed = productService.prewarm(List.of(1L, 2L, 3L));
+
+        assertThat(warmed).isEqualTo(2);
+        ArgumentCaptor<Map<String, ProductResponse>> cachedNow = ArgumentCaptor.forClass(Map.class);
+        verify(cacheClient).setAll(cachedNow.capture(), any());                 // one pipelined round trip
+        assertThat(cachedNow.getValue()).containsOnlyKeys(key(1), key(2));
+        verify(cacheClient, never()).get(anyString(), any());                   // pre-warm doesn't read Redis first
+    }
+
+    @Test
+    void prewarmWithNoIdsTouchesNothing() {
+        assertThat(productService.prewarm(List.of())).isZero();
+
+        verifyNoInteractions(productRepository, cacheClient);
     }
 
     private static String key(long id) {

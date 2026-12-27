@@ -5,3 +5,7 @@ spring:
   data:
     redis:
       database: 15        # tests use Redis drawer 15, never the project's drawer 1
+
+cache:
+  prewarm:
+    enabled: false        # tests start from a known empty cache

@@ -26,3 +26,10 @@ spring:
       port: 6379
       database: 1                      # Redis "drawer" 1, the same one you used in Redis Insight
       timeout: 500ms                   # give up on a slow Redis call after half a second
+
+# ---- Lesson 4.3: pre-warm the cache when the app starts ----
+cache:
+  prewarm:
+    enabled: true                      # false = start with an empty cache (the 1.11 "cold" run)
+    product-count: 1000                # products 1..1000 = the popular ones in load/01-product-page.js
+    batch-size: 500                    # ids per MySQL query (SELECT ... WHERE id IN (...)) and per Redis pipeline
